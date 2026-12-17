@@ -132,6 +132,7 @@ input[type=checkbox],input[type=radio]{width:auto;accent-color:var(--accent)}
 .auth-card .sub{color:var(--muted);margin:0 0 20px}
 .demo-box{margin-top:20px;padding:14px;border-radius:12px;background:var(--surface-2);font-size:13.5px;color:var(--muted)}
 .demo-box b{color:var(--text)}
+.auth-links{margin-top:14px;text-align:center}.auth-links .link-btn{color:var(--muted);font-weight:500}
 .demo-box .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
 @media(max-width:860px){.auth{grid-template-columns:1fr}.hero{padding:28px 22px 22px;gap:10px;border-right:0;border-bottom:1px solid var(--line)}.hero ul{display:none}.hero .seal{width:40px;height:40px;border-radius:12px}.hero h1{font-size:34px}.hero .lead{font-size:15.5px}.auth-side{place-items:start center;padding:24px 20px 40px}}
 
@@ -909,7 +910,22 @@ const CONFIG = {
     PLEDGE: "Mit deiner Zustimmung bestätigst du: Ich habe die Nutzungsbedingungen gelesen und verstanden. Ich halte mich daran und weiß, welche Folgen Verstöße haben können."
   },
   // Hinweis bei der Registrierung und in Chats (Transparenz gegenüber den Nutzern)
-  MONITOR_NOTICE: "Beiträge, Antworten und Abstimmungen werden zur Moderation protokolliert. Chats sind privat: Die Schulverwaltung sieht nur Nachrichten, die automatisch als bedenklich erkannt oder von einem Teilnehmer gemeldet werden."
+  // Datenschutzhinweise und Impressum (Kontomenü → "Datenschutz", Anmeldeseite unten).
+  // Alles in eckigen Klammern "[bitte ...]" bitte mit der Schulleitung und den Datenschutzbeauftragten ausfüllen.
+  PRIVACY: {
+    SCHULE: "[bitte ausfüllen: Name und Anschrift der Schule]",
+    VERANTWORTLICH: "[bitte ausfüllen: Schulleitung, Name]",
+    KONTAKT: "[bitte ausfüllen: E-Mail-Adresse oder Telefon der Schule]",
+    PROJEKT: "[bitte ausfüllen: Name der Lehrkraft, die das Projekt betreut]",
+    DSB: "[bitte ausfüllen: Name und Kontakt der oder des Datenschutzbeauftragten der Schule]",
+    RECHTSGRUNDLAGE: "[bitte mit der Schule klären: z. B. Einwilligung der Schülerinnen und Schüler bzw. ihrer Eltern (Art. 6 Abs. 1 lit. a DSGVO) oder Erfüllung des schulischen Bildungsauftrags (Art. 6 Abs. 1 lit. e DSGVO in Verbindung mit dem Schulgesetz des Landes)]",
+    LOESCHUNG: "[bitte ausfüllen: Datum, bis zu dem alle Daten gelöscht werden, z. B. zwei Wochen nach Projektende]",
+    AUFSICHT: "[bitte ausfüllen: zuständige Datenschutz-Aufsichtsbehörde des Landes]",
+    DATENBANK: "Supabase Inc. (USA), Server in Frankfurt am Main (EU)",
+    HOSTING: "Netlify, Inc. (USA)"
+  },
+  PROFILE_PICTURES: true,           // false = niemand kann ein Profilbild hochladen (keine Fotos von Personen)
+  MONITOR_NOTICE: "Beiträge und Antworten werden zur Moderation protokolliert, bei Abstimmungen nur, dass jemand abgestimmt hat, nicht was. Chats sind privat: Die Schulverwaltung sieht nur Nachrichten, die automatisch als bedenklich erkannt oder von einem Teilnehmer gemeldet werden."
 };
 /* ========================================================================= */
 
@@ -1239,6 +1255,23 @@ function makeSupabaseApi() {
     async signOut() { await sb.auth.signOut(); meId = null; },
     async serverTime() { const t0 = Date.now(); const { data, error } = await sb.rpc("server_time"); if (error || !data) return null; return Date.parse(data) - (t0 + Date.now()) / 2; },
     async acceptTerms(version) { const { error } = await sb.rpc("accept_terms", { p_version: version }); if (error) fail(error); },
+    async adminResetPlatform(scope) {
+      // Bilder zuerst entfernen: Danach gibt es keine Verweise mehr auf sie
+      const del = async (bucket, list) => { for (let i = 0; i < list.length; i += 100) await sb.storage.from(bucket).remove(list.slice(i, i + 100)).catch(() => { }); };
+      const { data: ps } = await sb.from("posts").select("image_path").not("image_path", "is", null).limit(10000);
+      await del(BUCKET, (ps || []).map(p => p.image_path).filter(Boolean));
+      if (scope === "alles") { const { data: us } = await sb.from("profiles").select("avatar_path, is_admin").not("avatar_path", "is", null).limit(10000); await del(AVATARS, (us || []).filter(u => !u.is_admin).map(u => u.avatar_path)); }
+      const { data, error } = await sb.rpc("admin_reset_platform", { p_scope: scope, p_confirm: "ZURÜCKSETZEN" }); if (error) fail(error); return data;
+    },
+    async deleteMyAccount(username) {
+      const { data: ps } = await sb.from("posts").select("image_path").eq("author_id", meId).not("image_path", "is", null).limit(5000);
+      const imgs = (ps || []).map(p => p.image_path).filter(Boolean);
+      for (let i = 0; i < imgs.length; i += 100) await sb.storage.from(BUCKET).remove(imgs.slice(i, i + 100)).catch(() => { });
+      const { data: pr } = await sb.from("profiles").select("avatar_path").eq("id", meId).maybeSingle();
+      if (pr && pr.avatar_path) await sb.storage.from(AVATARS).remove([pr.avatar_path]).catch(() => { });
+      const { error } = await sb.rpc("delete_my_account", { p_username: username }); if (error) fail(error);
+      await sb.auth.signOut().catch(() => { }); meId = null;
+    },
 
     /* ---- Beiträge ---- */
     async listPosts({ parentId = null, authorId = null, tag = null, roles = null, kind = null, authorIds = null, mode = "posts", before = null, limit = PAGE, q = null } = {}) {
@@ -1983,7 +2016,7 @@ function makeDemoApi() {
     if (db.votes.some(v => v.post_id === postId && v.user_id === uid)) return false;
     const opt = pd.options.find(o => o.id === optionId); if (!opt) return false;
     db.votes.push({ post_id: postId, user_id: uid, option_id: optionId, created_at: at || now() });
-    audit(uid, "vote", "post", postId, post.author_id, post.content, { option_id: optionId, option: opt.label }, at);
+    audit(uid, "vote", "post", postId, post.author_id, post.content, {}, at);
     voteReward(uid, postId);
     return true;
   }
@@ -2256,6 +2289,23 @@ function makeDemoApi() {
       sess.set(u.id); touch(u.id); return pubUser(u);
     },
     async signOut() { sess.set(null); },
+    async adminResetPlatform(scope) { sync(); needAdmin(); this.demo.reset(); return { scope }; },
+    async deleteMyAccount(username) {
+      sync(); const m = me(); if (m.is_admin) throw new Error("Admin-Konten löscht man direkt in Supabase (Authentication → Users).");
+      if (String(username || "").trim().toLowerCase() !== m.username) throw new Error("Bitte zur Bestätigung deinen Benutzernamen eintippen.");
+      const uid = m.id, x = X();
+      db.posts.filter(p => p.author_id === uid).map(p => p.id).forEach(id => { if (db.posts.some(p => p.id === id)) removePosts(id, uid); });
+      db.messages = db.messages.filter(v => v.sender_id !== uid && v.recipient_id !== uid);
+      db.follows = db.follows.filter(f => f.follower_id !== uid && f.followee_id !== uid);
+      db.likes = db.likes.filter(l => l.user_id !== uid); db.bookmarks = db.bookmarks.filter(l => l.user_id !== uid); db.views = db.views.filter(l => l.user_id !== uid); db.votes = db.votes.filter(l => l.user_id !== uid);
+      db.notifications = db.notifications.filter(n => n.user_id !== uid && n.actor_id !== uid); db.reports = db.reports.filter(r => r.reporter_id !== uid); db.warnings = db.warnings.filter(w => w.user_id !== uid);
+      x.members = (x.members || []).filter(v => v.user_id !== uid); x.blocks = (x.blocks || []).filter(b => b.blocker !== uid && b.blocked !== uid);
+      if (x.wallets) delete x.wallets[uid]; x.ledger = (x.ledger || []).filter(l => l.user_id !== uid); x.boosts = (x.boosts || []).filter(b => b.owner_id !== uid); if (x.strikes) delete x.strikes[uid];
+      const own = ["post_create", "reply_create", "poll_create", "vote", "vote_secret", "post_delete", "message_delete", "recovery_set", "password_reset_self", "terms_accept", "boost_buy", "boost_takeover"];
+      db.audit = db.audit.filter(a => !((a.actor_id === uid && own.includes(a.action)) || (a.target_user_id === uid && a.action === "post_delete")));
+      audit(null, "account_deleted", "user", null, null, "@" + m.username);
+      db.users = db.users.filter(u => u.id !== uid); sess.set(null); save();
+    },
     async acceptTerms(version) { sync(); const m = me(); m.terms_version = Math.max(m.terms_version || 0, version); m.terms_at = now(); save(); },
 
     async listPosts({ parentId = null, authorId = null, tag = null, roles = null, kind = null, authorIds = null, mode = "posts", before = null, limit = PAGE, q = null } = {}) {
@@ -3149,6 +3199,7 @@ function showAuth() {
   app().innerHTML = `<div class="auth"><section class="hero"><div class="seal">${ic("landmark")}</div><h1>${esc(CONFIG.STAATSNAME)}</h1><p class="lead">${esc(CONFIG.SLOGAN)}. Diskutieren, abstimmen, schreiben, alles in unserem eigenen Staat.</p><ul><li>${ic("newspaper")} Beiträge, Bilder und Neuigkeiten</li><li>${ic("poll")} Abstimmungen und Wahlen</li><li>${ic("mail")} Direktnachrichten an andere Bürger</li><li>${ic("shield")} Moderiert und sicher</li></ul></section>
   <section class="auth-side"><div class="auth-card"><h2 id="at">Willkommen zurück</h2><p class="sub" id="as">Melde dich mit deinem Konto an.</p>
   ${segHTML([["in", "Anmelden"], ["up", "Registrieren"]], pre.code ? "up" : "in", "fill")}<form id="af" style="margin-top:18px" novalidate></form>
+  <div class="auth-links"><button type="button" class="link-btn" data-privacy>Datenschutz und Impressum</button></div>
   ${DEMO ? `<div class="demo-box"><b>Demo-Modus.</b> Es gibt rund 35 simulierte Bürger. Alle Konten haben das Passwort <b>demo1234</b>, der Einladungscode ist <b>DEMO</b>.<div class="chips">${[["admin", "Verwaltung (Admin)"], ["lena_k", "Journalistin"], ["max_b", "Politiker"], ["sophie", "Bürgerin"]].map(([u, l]) => `<button type="button" class="chip" data-quick="${u}">${l}</button>`).join("")}</div></div>` : ""}
   </div></section></div>`;
   let mode = pre.code ? "up" : "in";
@@ -3210,7 +3261,7 @@ function showShell() {
     <aside class="right"><div class="search-box">${ic("search")}<input id="rs" type="search" placeholder="Suchen" aria-label="Suchen"></div>
     <div class="panel"><h3>${ic("trend")} Gerade im Gespräch</h3><div id="trends"><span class="muted" style="font-size:14px">Wird geladen…</span></div></div>
     ${DEMO ? `<div class="panel demo-panel" id="demo-side">${demoPanelHTML()}</div>` : ""}
-    <div class="panel"><h3>${ic("landmark")} Regeln</h3><ol>${CONFIG.RULES.map(r => `<li>${esc(r)}</li>`).join("")}</ol><button class="link-btn" data-act="terms" style="margin-top:8px">Alle Nutzungsbedingungen lesen</button></div></aside></div>
+    <div class="panel"><h3>${ic("landmark")} Regeln</h3><ol>${CONFIG.RULES.map(r => `<li>${esc(r)}</li>`).join("")}</ol><button class="link-btn" data-act="terms" style="margin-top:8px">Alle Nutzungsbedingungen lesen</button> · <button class="link-btn" data-privacy style="margin-top:8px">Datenschutz</button></div></aside></div>
     <nav class="tabbar" aria-label="Navigation"><button data-nav="/" data-r="home" aria-label="Start">${ic("home")}</button><button data-nav="/explore" data-r="search" aria-label="Entdecken">${ic("search")}</button><button class="mid" data-act="compose" aria-label="Neuer Beitrag">${ic("plus")}</button><button data-nav="/chat" data-r="mail" aria-label="Nachrichten">${ic("mail")}<span class="badge-dot" id="tb-chat" hidden></span></button><button data-nav="/u/${esc(me.username)}" data-r="user" aria-label="Profil">${ic("user")}</button>${me.is_admin ? `<button data-nav="/admin" data-r="shield" aria-label="Verwaltung">${ic("shield")}<span class="badge-dot" id="tb-admin" hidden></span></button>` : ""}</nav>`;
   renderBanner();
   $("#rs").addEventListener("keydown", e => { if (e.key === "Enter" && e.target.value.trim()) { navigate("/explore/" + encodeURIComponent(e.target.value.trim())); e.target.value = ""; } });
@@ -3451,7 +3502,7 @@ function editProfile() {
   let file = null, remove = false;
   modal({
     title: "Profil bearbeiten", wide: false,
-    body: `<div class="av-edit"><span id="av-prev">${avatarHTML(me, "lg")}</span><div><div class="btns" style="margin:0"><button class="btn small" type="button" id="av-up">${ic("camera")} Foto wählen</button><button class="btn small danger" type="button" id="av-rm">Entfernen</button></div><div class="muted" style="font-size:12.5px;margin-top:6px">Quadratisch zugeschnitten, wird verkleinert.</div></div><input type="file" accept="image/*" hidden id="av-file"></div>
+    body: `<div class="av-edit"${CONFIG.PROFILE_PICTURES === false ? " hidden" : ""}><span id="av-prev">${avatarHTML(me, "lg")}</span><div><div class="btns" style="margin:0"><button class="btn small" type="button" id="av-up">${ic("camera")} Foto wählen</button><button class="btn small danger" type="button" id="av-rm">Entfernen</button></div><div class="muted" style="font-size:12.5px;margin-top:6px">Quadratisch zugeschnitten, wird verkleinert.</div></div><input type="file" accept="image/*" hidden id="av-file"></div>
     <label class="field">Anzeigename<input id="pe-n" maxlength="30" value="${esc(me.display_name)}"></label><label class="field">Klasse<input id="pe-k" maxlength="8" value="${esc(me.klasse || "")}"></label><label class="field">Über mich<textarea id="pe-b" rows="3" maxlength="160" style="resize:vertical">${esc(me.bio || "")}</textarea></label><div class="err"></div>`,
     actions: [{ label: "Abbrechen", value: null }, {
       label: "Speichern", cls: "primary", value: true, run: async w => {
@@ -3598,7 +3649,7 @@ async function viewThread(id, v, stale, username) {
 }
 
 /* ------------------------------ Verwaltung ------------------------------ */
-const LOGIC = { boost_buy: ["megaphone", ""], boost_takeover: ["megaphone", "adm"], admin_coins: ["coin", "adm"], admin_coin_cfg: ["coin", "adm"], admin_boost_cancel: ["megaphone", "adm"], vote_secret: ["lock", "vote"], admin_freeze: ["stop", "adm"], admin_quiet: ["moon", "adm"], admin_banner: ["megaphone", "adm"], admin_perms: ["key", "adm"], admin_office_create: ["medal", "adm"], admin_office_delete: ["medal", "adm"], admin_office_assign: ["medal", "adm"], group_create: ["users", ""], group_delete: ["users", "del"], group_kick: ["users", "adm"], admin_password_reset: ["lock", "adm"], password_reset_self: ["key", ""], recovery_set: ["key", ""], admin_export: ["download", "adm"], admin_timeout: ["clock", "adm"], post_create: ["edit", ""], reply_create: ["reply", ""], poll_create: ["poll", ""], post_delete: ["trash", "del"], vote: ["check", "vote"], message_send: ["mail", ""], message_delete: ["trash", "del"], report_create: ["flag", ""], admin_ban: ["shield", "adm"], admin_unban: ["shield", "adm"], admin_role: ["key", "adm"], admin_pin: ["pin", "adm"], admin_avatar_clear: ["camera", "adm"], admin_chat_view: ["eye", "adm"], admin_auto_sanction: ["shield", "adm"], admin_sanction_cfg: ["shield", "adm"], admin_limits: ["clock", "adm"], admin_strikes: ["shield", "adm"], admin_boost_cancel_all: ["megaphone", "adm"], terms_accept: ["check", ""] };
+const LOGIC = { boost_buy: ["megaphone", ""], boost_takeover: ["megaphone", "adm"], admin_coins: ["coin", "adm"], admin_coin_cfg: ["coin", "adm"], admin_boost_cancel: ["megaphone", "adm"], vote_secret: ["lock", "vote"], admin_freeze: ["stop", "adm"], admin_quiet: ["moon", "adm"], admin_banner: ["megaphone", "adm"], admin_perms: ["key", "adm"], admin_office_create: ["medal", "adm"], admin_office_delete: ["medal", "adm"], admin_office_assign: ["medal", "adm"], group_create: ["users", ""], group_delete: ["users", "del"], group_kick: ["users", "adm"], admin_password_reset: ["lock", "adm"], password_reset_self: ["key", ""], recovery_set: ["key", ""], admin_export: ["download", "adm"], admin_timeout: ["clock", "adm"], post_create: ["edit", ""], reply_create: ["reply", ""], poll_create: ["poll", ""], post_delete: ["trash", "del"], vote: ["check", "vote"], message_send: ["mail", ""], message_delete: ["trash", "del"], report_create: ["flag", ""], admin_ban: ["shield", "adm"], admin_unban: ["shield", "adm"], admin_role: ["key", "adm"], admin_pin: ["pin", "adm"], admin_avatar_clear: ["camera", "adm"], admin_chat_view: ["eye", "adm"], admin_reset: ["trash", "del"], account_deleted: ["trash", "del"], admin_auto_sanction: ["shield", "adm"], admin_sanction_cfg: ["shield", "adm"], admin_limits: ["clock", "adm"], admin_strikes: ["shield", "adm"], admin_boost_cancel_all: ["megaphone", "adm"], terms_accept: ["check", ""] };
 function logText(r) {
   const who = userLink(r.actor), tg = userLink(r.target), d = r.details || {};
   switch (r.action) {
@@ -3606,7 +3657,9 @@ function logText(r) {
     case "reply_create": return `${who} hat geantwortet${r.target ? " an " + tg : ""}`;
     case "poll_create": return `${who} hat eine Abstimmung erstellt`;
     case "post_delete": return d.by_admin ? `${who} (Verwaltung) hat einen Beitrag von ${tg} gelöscht` : `${who} hat einen eigenen Beitrag gelöscht`;
-    case "vote": return `${who} hat abgestimmt: <b>${esc(d.option || "?")}</b>`;
+    case "vote": return d.option ? `${who} hat abgestimmt: <b>${esc(d.option)}</b>` : `${who} hat abgestimmt`;
+    case "admin_reset": return `${who} hat die Plattform <b>zurückgesetzt</b> (${d.scope === "alles" ? "alles, " + (d.users_deleted ?? 0) + " Konten gelöscht" : "nur Inhalte"})`;
+    case "account_deleted": return `Das Konto <b>${esc(r.content || "")}</b> wurde von der Person selbst gelöscht`;
     case "message_delete": return d.by_admin ? `${who} (Verwaltung) hat eine Chat-Nachricht gelöscht` : `${who} hat eine eigene Chat-Nachricht gelöscht`;
     case "report_create": return `${who} hat ${r.subject_type === "message" ? "eine Chat-Nachricht" : r.subject_type === "user" ? "die Person" : "einen Beitrag"} ${r.subject_type === "user" ? tg : "von " + tg} gemeldet`;
     case "admin_timeout": return d.minutes ? `${who} hat ${tg} für <b>${d.minutes} Min.</b> in den Timeout geschickt` : `${who} hat den Timeout von ${tg} aufgehoben`;
@@ -4179,7 +4232,8 @@ async function adminCtrl(ab, good) {
     <div class="field" style="margin-top:12px">Gilt an diesen Abenden<div class="chips" id="qt-d">${DAYS.map(([n, l]) => `<button type="button" class="chip${days.has(n) ? " on" : ""}" data-d="${n}">${l}</button>`).join("")}</div><small class="muted">Ein Abend zählt mit seiner Nacht: „Fr“ gilt von Freitagabend bis Samstagmorgen.</small></div>
     <label class="field">Nachricht (freiwillig)<input id="qt-m" maxlength="200" placeholder="z. B. Gute Nacht! Morgen früh geht es weiter." value="${esc(st.quiet_msg || "")}"></label><div class="err" id="qt-err"></div>
     <div class="ctrl-sum" id="qt-sum"></div><button class="btn primary" id="qt-go">${ic("check")} Speichern</button></div>
-  <div class="card ctrl"><div class="ctrl-h"><span class="ctrl-ic info">${ic("megaphone")}</span><div><h3>Ankündigungsbanner</h3><p>Ein Hinweis ganz oben für alle, zum Beispiel für Wahltermine oder Regeln. Jede Person kann ihn wegklicken.</p></div></div><div id="bn-box">${bannerEditorHTML(st)}</div></div>`;
+  <div class="card ctrl"><div class="ctrl-h"><span class="ctrl-ic info">${ic("megaphone")}</span><div><h3>Ankündigungsbanner</h3><p>Ein Hinweis ganz oben für alle, zum Beispiel für Wahltermine oder Regeln. Jede Person kann ihn wegklicken.</p></div></div><div id="bn-box">${bannerEditorHTML(st)}</div></div>
+  ${resetCardHTML()}`;
   $("#fz-go", ab).onclick = async () => {
     const msg = $("#fz-m", ab).value.trim();
     if (st.freeze) { try { await api.setFreeze(false, ""); toast("Notbremse gelöst"); adminTab("ctrl", [], good); live(); } catch (e) { toast(friendly(e.message), "error"); } return; }
@@ -4893,6 +4947,62 @@ function enter() {
   go(location.hash.slice(1) || "/");
   live(); checkTerms().then(checkSanctionNotice).finally(showWarnings);
 }
+/* ============================== Version 12: Datenschutz, Konto löschen, Zurücksetzen ============================== */
+const PRIV = CONFIG.PRIVACY || {};
+const privText = s => esc(s || "").replace(/\[bitte[^\]]*\]/g, m => `<mark>${m}</mark>`);
+const privSec = (title, items) => `<section class="terms-sec"><h4>${esc(title)}</h4><ul>${items.map(i => `<li>${i}</li>`).join("")}</ul></section>`;
+function privacyHTML() {
+  const name = esc(CONFIG.STAATSNAME || "Schulstaat");
+  return `<div class="terms">${me && me.is_admin && /\[bitte/.test(JSON.stringify(PRIV)) ? `<div class="notice" style="margin:0 0 12px">${ic("alert")}<span>Nur für die Verwaltung sichtbar: Die markierten Stellen bitte in <b>index.html</b> unter <b>CONFIG → PRIVACY</b> ausfüllen.</span></div>` : ""}
+  <p class="terms-intro">Hier steht, welche Daten ${name} verarbeitet, wozu, wer sie sehen kann und welche Rechte du hast.</p>
+  ${privSec("1. Wer ist verantwortlich?", [`Verantwortlich ist die Schule: ${privText(PRIV.SCHULE)}`, `Vertreten durch: ${privText(PRIV.VERANTWORTLICH)}`, `Kontakt: ${privText(PRIV.KONTAKT)}`, `Betreuung des Projekts: ${privText(PRIV.PROJEKT)}`, `Datenschutzbeauftragte(r): ${privText(PRIV.DSB)}`])}
+  ${privSec("2. Worum geht es?", [`${name} ist eine Plattform für das Schulprojekt „Schule als Staat“. Sie ist nur mit einem Einladungscode der Schule nutzbar und nur für die Dauer des Projekts gedacht.`])}
+  ${privSec("3. Welche Daten werden verarbeitet?", ["Anmeldung: Benutzername, Passwort (nur verschlüsselt gespeichert), Einladungscode und Klasse. Eine echte E-Mail-Adresse ist nicht nötig.", "Profil: Anzeigename, Klasse, Text „Über mich“" + (CONFIG.PROFILE_PICTURES === false ? "." : " und freiwillig ein Profilbild."), "Inhalte: Beiträge, Antworten, Bilder, Likes, Merkliste, Abstimmungen, Chat-Nachrichten, Meldungen, Gruppen und Ämter.", "Nutzung: welche Beiträge du schon gesehen hast, Zeitpunkte, RNG-Taler und Anzeigen.", "Moderation: ein Protokoll (wer hat wann was gepostet, gelöscht oder gemeldet) und Verwarnungen. Bitte verwende keine echten Namen, Adressen, Telefonnummern oder Fotos von Personen."])}
+  ${privSec("4. Wozu?", ["Damit die Plattform funktioniert: Anmelden, Schreiben, Abstimmen, Chatten.", "Zum Schutz aller: Ein automatischer Filter erkennt bedenkliche Inhalte, und alle können Inhalte melden. Die Verwaltung prüft diese Fälle. Details stehen in den Nutzungsbedingungen.", `Rechtsgrundlage: ${privText(PRIV.RECHTSGRUNDLAGE)}`])}
+  ${privSec("5. Wer kann was sehen?", ["Beiträge, Antworten und Profile sehen alle angemeldeten Mitglieder.", "Chats sehen nur die Beteiligten. Die Verwaltung sieht eine Nachricht nur, wenn der Filter sie als bedenklich erkennt oder jemand sie meldet.", "Abstimmungen: Andere sehen nur das Gesamtergebnis. Die Verwaltung sieht im Protokoll nur, dass jemand abgestimmt hat, nicht was. Bei geheimen Wahlen wird gar nicht gespeichert, wer was gewählt hat.", "Die Verwaltung sind die Lehrkräfte und Personen, die die Schule dafür bestimmt hat."])}
+  ${privSec("6. Wer verarbeitet die Daten im Auftrag der Schule?", [`Datenbank: ${privText(PRIV.DATENBANK)}`, `Bereitstellung der Webseite: ${privText(PRIV.HOSTING)}`, "Mit diesen Dienstleistern gibt es Verträge zur Auftragsverarbeitung. Weil es Unternehmen mit Sitz in den USA sind, kann ein Zugriff aus den USA nicht völlig ausgeschlossen werden; er ist vertraglich abgesichert. Die Daten werden nicht verkauft und nicht für Werbung genutzt."])}
+  ${privSec("7. Wie lange werden die Daten gespeichert?", [`Bis zum Ende des Projekts. Spätestens ${privText(PRIV.LOESCHUNG)} wird alles gelöscht.`, "Du kannst dein Konto jederzeit selbst löschen: Kontomenü → „Konto löschen“. Dann verschwinden dein Profil und alle deine Inhalte sofort. Meldungen über dich und Einträge in der Prüfung der Verwaltung bleiben bis zum Projektende, damit andere geschützt sind."])}
+  ${privSec("8. Speicher im Browser", ["Es gibt keine Werbe- oder Tracking-Cookies. Im Browser gespeichert werden nur deine Anmeldung und Einstellungen wie das dunkle Design."])}
+  ${privSec("9. Deine Rechte", ["Du kannst Auskunft über deine Daten verlangen, falsche Daten berichtigen und Daten löschen lassen, die Verarbeitung einschränken lassen und widersprechen. Eine Einwilligung kannst du jederzeit widerrufen.", `Wende dich dafür an die Schule (${privText(PRIV.KONTAKT)}) oder an die Datenschutzbeauftragten (${privText(PRIV.DSB)}).`, `Du hast außerdem das Recht, dich bei der Datenschutz-Aufsichtsbehörde zu beschweren: ${privText(PRIV.AUFSICHT)}.`])}
+  ${privSec("Impressum", [privText(PRIV.SCHULE), `Verantwortlich: ${privText(PRIV.VERANTWORTLICH)}`, `Kontakt: ${privText(PRIV.KONTAKT)}`])}</div>`;
+}
+function privacyDialog() {
+  return modal({ title: "Datenschutz und Impressum", wide: true, body: `<div class="terms-scroll" tabindex="0">${privacyHTML()}</div>`, actions: [{ label: "Schließen", cls: "primary", value: true }] });
+}
+document.addEventListener("click", e => { const b = e.target.closest("[data-privacy]"); if (!b) return; e.preventDefault(); privacyDialog(); });
+
+/* ---- Eigenes Konto löschen ---- */
+async function deleteAccountFlow() {
+  if (me.is_admin) return modal({ title: "Konto löschen", body: `<p style="margin:4px 0 10px">Admin-Konten werden direkt in Supabase gelöscht (Authentication → Users), damit sich die Verwaltung nicht aus Versehen aussperrt.</p>`, actions: [{ label: "Verstanden", cls: "primary", value: true }] });
+  const ok = await modal({
+    title: "", body: `<div class="big-confirm danger"><div class="bc-ic">${ic("trash")}</div><h3>Konto endgültig löschen?</h3><p>Gelöscht werden dein Profil, alle deine Beiträge, Antworten, Bilder, Likes, Abstimmungen, Chats, Mitteilungen und ${esc(CURR())}. Das kann niemand rückgängig machen.</p></div>
+      <p class="muted" style="font-size:13.5px;margin:0 0 12px">Meldungen über dich und Einträge in der Prüfung der Verwaltung bleiben bis zum Projektende gespeichert, damit andere geschützt sind.</p>
+      <label class="field">Zur Bestätigung deinen Benutzernamen eintippen: <b>${esc(me.username)}</b><input id="dl-u" autocapitalize="none" autocomplete="off" spellcheck="false"></label><div class="err"></div>`,
+    actions: [{ label: "Abbrechen", value: null }, { label: "Endgültig löschen", cls: "danger solid", value: true, run: async w => { const u = $("#dl-u", w).value.trim().toLowerCase(); if (u !== me.username) throw new Error("Der Benutzername stimmt nicht."); await api.deleteMyAccount(u); } }]
+  });
+  if (!ok) return;
+  me = null; stopLive(); histStack = []; current = "/"; try { history.replaceState(null, "", location.pathname); } catch (e) { }
+  showAuth(); toast("Dein Konto wurde gelöscht.");
+}
+
+/* ---- Verwaltung: Plattform zurücksetzen ---- */
+const resetCardHTML = () => `<div class="card ctrl"><div class="ctrl-h"><span class="ctrl-ic bad">${ic("trash")}</span><div><h3>Plattform zurücksetzen</h3><p>Für einen Neustart, zum Beispiel vor einer Vorführung oder nach einer Testphase. Einstellungen, Filterwörter, Einladungscodes und die Admin-Konten bleiben erhalten.</p></div></div>
+  <div class="btns" style="margin:0"><button class="btn danger" data-reset="inhalte">${ic("trash")} Nur Inhalte löschen</button><button class="btn danger solid" data-reset="alles">${ic("trash")} Alles löschen, auch die Konten</button></div>
+  <small class="muted">Tipp: Vorher unter „Protokoll“ → „Exportieren“ sichern, falls ihr etwas aufheben wollt.</small></div>`;
+async function adminResetFlow(scope) {
+  const alles = scope === "alles";
+  const res = await modal({
+    title: "", body: `<div class="big-confirm danger"><div class="bc-ic">${ic("trash")}</div><h3>${alles ? "Alles zurücksetzen?" : "Alle Inhalte löschen?"}</h3><p>${alles ? "Gelöscht werden <b>alle Konten außer den Admin-Konten</b> sowie alle Beiträge, Bilder, Abstimmungen, Chats, Mitteilungen, Meldungen, das Protokoll, " + esc(CURR()) + ", Anzeigen, Gruppen und Ämter. Die Einladungscodes werden wieder frei." : "Gelöscht werden alle Beiträge, Bilder, Abstimmungen, Chats, Mitteilungen, Meldungen, das Protokoll, " + esc(CURR()) + ", Anzeigen, Gruppen, Ämter und Verwarnungen. <b>Alle Konten bleiben bestehen.</b>"}</p></div>
+      <p class="muted" style="font-size:13.5px;margin:0 0 12px">Bleiben erhalten: Einstellungen (${esc(CURR())}, Limits, Strafstufen, Nachtruhe), Filterwörter, Einladungscodes und die Admin-Konten. Das lässt sich nicht rückgängig machen.</p>
+      <label class="field">Zur Bestätigung <b>ZURÜCKSETZEN</b> eintippen<input id="rs-c" autocomplete="off" autocapitalize="characters" spellcheck="false"></label><div class="err"></div>`,
+    actions: [{ label: "Abbrechen", value: null }, { label: alles ? "Alles löschen" : "Inhalte löschen", cls: "danger solid", value: true, run: async w => { if ($("#rs-c", w).value.trim().toUpperCase() !== "ZURÜCKSETZEN") throw new Error("Bitte genau ZURÜCKSETZEN eintippen."); return (await api.adminResetPlatform(scope)) || true; } }]
+  });
+  if (!res) return;
+  toast(alles ? "Alles zurückgesetzt" : "Alle Inhalte gelöscht");
+  setTimeout(() => location.reload(), 900);
+}
+document.addEventListener("click", e => { const b = e.target.closest("[data-reset]"); if (!b || !me || !me.is_admin) return; adminResetFlow(b.dataset.reset).catch(err => toast(friendly(err.message), "error")); });
+
 function userMenu(anchor) {
   const dark = document.documentElement.dataset.theme === "dark";
   menu(anchor, [
@@ -4902,6 +5012,7 @@ function userMenu(anchor) {
     ...(blocksOn() ? [{ label: "Blockierte Personen", icon: "shield", fn: () => blockedListDialog().catch(e => toast(friendly(e.message), "error")) }] : []),
     { label: "Passwort ändern", icon: "lock", fn: changePasswordFlow },
     { label: "Nutzungsbedingungen", icon: "landmark", fn: () => termsDialog() },
+    { label: "Datenschutz und Impressum", icon: "lock", fn: () => privacyDialog() },
     ...(extOn() ? [{ label: "Wiederherstellungscode erneuern", icon: "key", fn: newRecoveryFlow }] : []),
     ...(extOn() && !me.is_admin && hasPerm("ankuendigen") ? [{ label: "Ankündigung schreiben", icon: "megaphone", fn: () => bannerDialog().catch(e => toast(friendly(e.message), "error")) }] : []),
     ...(extOn() && !me.is_admin && hasPerm("aemter_vergeben") ? [{ label: "Ämter verwalten", icon: "medal", fn: () => officesModal().catch(e => toast(friendly(e.message), "error")) }] : []),
@@ -4909,6 +5020,7 @@ function userMenu(anchor) {
     { label: dark ? "Helles Design" : "Dunkles Design", icon: dark ? "sun" : "moon", fn: () => { const t = dark ? "light" : "dark"; document.documentElement.dataset.theme = t; store.set("schulstaat_theme", t); } },
     ...(DEMO ? [{ label: "Demo-Steuerung", icon: "zap", fn: () => modal({ title: "Demo-Steuerung", body: `<div class="demo-panel" id="demo-modal">${demoPanelHTML()}</div>`, onMount: w => bindDemo($("#demo-modal", w)) }) }] : []),
     "-",
+    { label: "Konto löschen", icon: "trash", danger: true, fn: () => deleteAccountFlow().catch(e => toast(friendly(e.message), "error")) },
     { label: "Abmelden", icon: "logout", danger: true, fn: async () => { await api.signOut(); me = null; stopLive(); histStack = []; current = "/"; try { history.replaceState(null, "", location.pathname); } catch (e) { } showAuth(); } }
   ]);
 }
