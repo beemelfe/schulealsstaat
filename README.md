@@ -7,8 +7,9 @@ Soziale Plattform für das Schulprojekt „Schule als Staat“: Beiträge, Absti
 | Datei | Wofür |
 |---|---|
 | `index.html` | Die komplette Plattform. Ganz oben im Block `CONFIG` stehen Name, Supabase-Zugang, Regeln, Nutzungsbedingungen (`TERMS`) und Datenschutzhinweise (`PRIVACY`). |
-| `supabase_komplett.sql` | Das komplette Datenbank-Setup (Version 5 bis 12) für ein **neues** Supabase-Projekt. Einmal im SQL Editor ausführen. |
+| `supabase_komplett.sql` | Das komplette Datenbank-Setup (Version 5 bis 13) für ein **neues** Supabase-Projekt. Einmal im SQL Editor ausführen. |
 | `supabase_v12.sql` | Nur die neueste Erweiterung (Zurücksetzen, Konto löschen, anonyme Abstimmungen im Protokoll). Für ein Projekt, das schon bis Version 11 eingerichtet ist. |
+| `supabase_v13.sql` | Verwaltung kann einzelne Konten löschen. Nach `supabase_v12.sql` ausführen. |
 | `supabase_reset.sql` | Alles zurücksetzen per SQL Editor (falls die Verwaltung nicht erreichbar ist). |
 
 Ohne Supabase-Adresse in `CONFIG` läuft `index.html` im Demo-Modus mit simulierten Nutzern.
@@ -16,7 +17,7 @@ Ohne Supabase-Adresse in `CONFIG` läuft `index.html` im Demo-Modus mit simulier
 ## Einrichten
 
 1. Supabase-Projekt anlegen (Region Frankfurt).
-2. Neues Projekt: `supabase_komplett.sql` im SQL Editor einfügen und einmal **Run**. Ein bestehendes Projekt mit Version 11: nur `supabase_v12.sql` ausführen. Beide Dateien lassen sich gefahrlos mehrfach ausführen.
+2. Neues Projekt: `supabase_komplett.sql` im SQL Editor einfügen und einmal **Run**. Ein bestehendes Projekt mit Version 11: `supabase_v12.sql` und danach `supabase_v13.sql` ausführen. Beide Dateien lassen sich gefahrlos mehrfach ausführen.
 3. Project URL und anon key in `index.html` eintragen (`SUPABASE_URL`, `SUPABASE_ANON_KEY`).
 4. In Supabase: Authentication → Email → „Confirm email“ **aus**, Mindestlänge für Passwörter **8**. Captcha nicht einschalten.
 5. `index.html` hochladen (zum Beispiel per Drag & Drop bei Netlify).
@@ -33,6 +34,12 @@ Gratis-Projekte bei Supabase werden nach etwa einer Woche ohne Nutzung pausiert 
 - **Alles löschen, auch die Konten:** zusätzlich werden alle Konten außer den Admin-Konten gelöscht und die Einladungscodes werden wieder frei.
 
 Erhalten bleiben immer: Einstellungen (Taler, Limits, Strafstufen, Nachtruhe), Filterwörter, Einladungscodes und die Admin-Konten. Zur Bestätigung muss man `ZURÜCKSETZEN` eintippen. Hochgeladene Bilder werden dabei mit gelöscht. Falls einzelne übrig bleiben: Supabase → Storage → `post-images` / `avatars`.
+
+## Konten löschen
+
+- **Durch die Verwaltung:** Verwaltung → Nutzer → „Konto löschen“, oder in der Akte einer Person. Zur Bestätigung den Benutzernamen eintippen. Gelöscht werden das Konto und alle Inhalte der Person; im Protokoll steht, wer das Konto gelöscht hat. Admin-Konten und das eigene Konto lassen sich dort nicht löschen (Schutz vor Aussperren), das geht in Supabase unter Authentication → Users.
+- **Alle Konten auf einmal:** Verwaltung → Steuerung → Plattform zurücksetzen → „Alles löschen, auch die Konten“.
+- **Durch die Person selbst:** Kontomenü → „Konto löschen“.
 
 ## Datenschutz
 

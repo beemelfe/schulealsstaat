@@ -1263,6 +1263,14 @@ function makeSupabaseApi() {
       if (scope === "alles") { const { data: us } = await sb.from("profiles").select("avatar_path, is_admin").not("avatar_path", "is", null).limit(10000); await del(AVATARS, (us || []).filter(u => !u.is_admin).map(u => u.avatar_path)); }
       const { data, error } = await sb.rpc("admin_reset_platform", { p_scope: scope, p_confirm: "ZURÜCKSETZEN" }); if (error) fail(error); return data;
     },
+    async adminDeleteUser(userId, username) {
+      const { data: ps } = await sb.from("posts").select("image_path").eq("author_id", userId).not("image_path", "is", null).limit(5000);
+      const imgs = (ps || []).map(p => p.image_path).filter(Boolean);
+      for (let i = 0; i < imgs.length; i += 100) await sb.storage.from(BUCKET).remove(imgs.slice(i, i + 100)).catch(() => { });
+      const { data: pr } = await sb.from("profiles").select("avatar_path").eq("id", userId).maybeSingle();
+      if (pr && pr.avatar_path) await sb.storage.from(AVATARS).remove([pr.avatar_path]).catch(() => { });
+      const { error } = await sb.rpc("admin_delete_user", { target: userId, p_username: username }); if (error) fail(error);
+    },
     async deleteMyAccount(username) {
       const { data: ps } = await sb.from("posts").select("image_path").eq("author_id", meId).not("image_path", "is", null).limit(5000);
       const imgs = (ps || []).map(p => p.image_path).filter(Boolean);
@@ -2030,6 +2038,19 @@ function makeDemoApi() {
     flagIf("message", id, from, to, content, at);
     return id;
   }
+  function purgeUser(uid) {
+    const x = X();
+    db.posts.filter(p => p.author_id === uid).map(p => p.id).forEach(id => { if (db.posts.some(p => p.id === id)) removePosts(id, uid); });
+    db.messages = db.messages.filter(v => v.sender_id !== uid && v.recipient_id !== uid);
+    db.follows = db.follows.filter(f => f.follower_id !== uid && f.followee_id !== uid);
+    db.likes = db.likes.filter(l => l.user_id !== uid); db.bookmarks = db.bookmarks.filter(l => l.user_id !== uid); db.views = db.views.filter(l => l.user_id !== uid); db.votes = db.votes.filter(l => l.user_id !== uid);
+    db.notifications = db.notifications.filter(n => n.user_id !== uid && n.actor_id !== uid); db.reports = db.reports.filter(r => r.reporter_id !== uid); db.warnings = db.warnings.filter(w => w.user_id !== uid);
+    x.members = (x.members || []).filter(v => v.user_id !== uid); x.blocks = (x.blocks || []).filter(b => b.blocker !== uid && b.blocked !== uid);
+    if (x.wallets) delete x.wallets[uid]; x.ledger = (x.ledger || []).filter(l => l.user_id !== uid); x.boosts = (x.boosts || []).filter(b => b.owner_id !== uid); if (x.strikes) delete x.strikes[uid];
+    const own = ["post_create", "reply_create", "poll_create", "vote", "vote_secret", "post_delete", "message_delete", "recovery_set", "password_reset_self", "terms_accept", "boost_buy", "boost_takeover"];
+    db.audit = db.audit.filter(a => !((a.actor_id === uid && own.includes(a.action)) || (a.target_user_id === uid && a.action === "post_delete")));
+    db.users = db.users.filter(u => u.id !== uid);
+  }
   function removePosts(id, by, at) {
     const kill = new Set([id]); let grow = true;
     while (grow) { grow = false; db.posts.forEach(p => { if (p.parent_id && kill.has(p.parent_id) && !kill.has(p.id)) { kill.add(p.id); grow = true; } }); }
@@ -2293,18 +2314,14 @@ function makeDemoApi() {
     async deleteMyAccount(username) {
       sync(); const m = me(); if (m.is_admin) throw new Error("Admin-Konten löscht man direkt in Supabase (Authentication → Users).");
       if (String(username || "").trim().toLowerCase() !== m.username) throw new Error("Bitte zur Bestätigung deinen Benutzernamen eintippen.");
-      const uid = m.id, x = X();
-      db.posts.filter(p => p.author_id === uid).map(p => p.id).forEach(id => { if (db.posts.some(p => p.id === id)) removePosts(id, uid); });
-      db.messages = db.messages.filter(v => v.sender_id !== uid && v.recipient_id !== uid);
-      db.follows = db.follows.filter(f => f.follower_id !== uid && f.followee_id !== uid);
-      db.likes = db.likes.filter(l => l.user_id !== uid); db.bookmarks = db.bookmarks.filter(l => l.user_id !== uid); db.views = db.views.filter(l => l.user_id !== uid); db.votes = db.votes.filter(l => l.user_id !== uid);
-      db.notifications = db.notifications.filter(n => n.user_id !== uid && n.actor_id !== uid); db.reports = db.reports.filter(r => r.reporter_id !== uid); db.warnings = db.warnings.filter(w => w.user_id !== uid);
-      x.members = (x.members || []).filter(v => v.user_id !== uid); x.blocks = (x.blocks || []).filter(b => b.blocker !== uid && b.blocked !== uid);
-      if (x.wallets) delete x.wallets[uid]; x.ledger = (x.ledger || []).filter(l => l.user_id !== uid); x.boosts = (x.boosts || []).filter(b => b.owner_id !== uid); if (x.strikes) delete x.strikes[uid];
-      const own = ["post_create", "reply_create", "poll_create", "vote", "vote_secret", "post_delete", "message_delete", "recovery_set", "password_reset_self", "terms_accept", "boost_buy", "boost_takeover"];
-      db.audit = db.audit.filter(a => !((a.actor_id === uid && own.includes(a.action)) || (a.target_user_id === uid && a.action === "post_delete")));
-      audit(null, "account_deleted", "user", null, null, "@" + m.username);
-      db.users = db.users.filter(u => u.id !== uid); sess.set(null); save();
+      purgeUser(m.id); audit(null, "account_deleted", "user", null, null, "@" + m.username); sess.set(null); save();
+    },
+    async adminDeleteUser(userId, username) {
+      sync(); const a = needAdmin(), u = byId(userId); if (!u) throw new Error("Konto nicht gefunden");
+      if (u.id === a.id) throw new Error("Dein eigenes Konto kannst du hier nicht löschen.");
+      if (u.is_admin) throw new Error("Admin-Konten werden direkt in Supabase gelöscht (Authentication → Users).");
+      if (String(username || "").trim().toLowerCase() !== u.username) throw new Error("Bitte zur Bestätigung den Benutzernamen der Person eintippen.");
+      purgeUser(u.id); audit(a.id, "admin_user_delete", "user", null, null, "@" + u.username); save();
     },
     async acceptTerms(version) { sync(); const m = me(); m.terms_version = Math.max(m.terms_version || 0, version); m.terms_at = now(); save(); },
 
@@ -3649,7 +3666,7 @@ async function viewThread(id, v, stale, username) {
 }
 
 /* ------------------------------ Verwaltung ------------------------------ */
-const LOGIC = { boost_buy: ["megaphone", ""], boost_takeover: ["megaphone", "adm"], admin_coins: ["coin", "adm"], admin_coin_cfg: ["coin", "adm"], admin_boost_cancel: ["megaphone", "adm"], vote_secret: ["lock", "vote"], admin_freeze: ["stop", "adm"], admin_quiet: ["moon", "adm"], admin_banner: ["megaphone", "adm"], admin_perms: ["key", "adm"], admin_office_create: ["medal", "adm"], admin_office_delete: ["medal", "adm"], admin_office_assign: ["medal", "adm"], group_create: ["users", ""], group_delete: ["users", "del"], group_kick: ["users", "adm"], admin_password_reset: ["lock", "adm"], password_reset_self: ["key", ""], recovery_set: ["key", ""], admin_export: ["download", "adm"], admin_timeout: ["clock", "adm"], post_create: ["edit", ""], reply_create: ["reply", ""], poll_create: ["poll", ""], post_delete: ["trash", "del"], vote: ["check", "vote"], message_send: ["mail", ""], message_delete: ["trash", "del"], report_create: ["flag", ""], admin_ban: ["shield", "adm"], admin_unban: ["shield", "adm"], admin_role: ["key", "adm"], admin_pin: ["pin", "adm"], admin_avatar_clear: ["camera", "adm"], admin_chat_view: ["eye", "adm"], admin_reset: ["trash", "del"], account_deleted: ["trash", "del"], admin_auto_sanction: ["shield", "adm"], admin_sanction_cfg: ["shield", "adm"], admin_limits: ["clock", "adm"], admin_strikes: ["shield", "adm"], admin_boost_cancel_all: ["megaphone", "adm"], terms_accept: ["check", ""] };
+const LOGIC = { boost_buy: ["megaphone", ""], boost_takeover: ["megaphone", "adm"], admin_coins: ["coin", "adm"], admin_coin_cfg: ["coin", "adm"], admin_boost_cancel: ["megaphone", "adm"], vote_secret: ["lock", "vote"], admin_freeze: ["stop", "adm"], admin_quiet: ["moon", "adm"], admin_banner: ["megaphone", "adm"], admin_perms: ["key", "adm"], admin_office_create: ["medal", "adm"], admin_office_delete: ["medal", "adm"], admin_office_assign: ["medal", "adm"], group_create: ["users", ""], group_delete: ["users", "del"], group_kick: ["users", "adm"], admin_password_reset: ["lock", "adm"], password_reset_self: ["key", ""], recovery_set: ["key", ""], admin_export: ["download", "adm"], admin_timeout: ["clock", "adm"], post_create: ["edit", ""], reply_create: ["reply", ""], poll_create: ["poll", ""], post_delete: ["trash", "del"], vote: ["check", "vote"], message_send: ["mail", ""], message_delete: ["trash", "del"], report_create: ["flag", ""], admin_ban: ["shield", "adm"], admin_unban: ["shield", "adm"], admin_role: ["key", "adm"], admin_pin: ["pin", "adm"], admin_avatar_clear: ["camera", "adm"], admin_chat_view: ["eye", "adm"], admin_reset: ["trash", "del"], admin_user_delete: ["trash", "del"], account_deleted: ["trash", "del"], admin_auto_sanction: ["shield", "adm"], admin_sanction_cfg: ["shield", "adm"], admin_limits: ["clock", "adm"], admin_strikes: ["shield", "adm"], admin_boost_cancel_all: ["megaphone", "adm"], terms_accept: ["check", ""] };
 function logText(r) {
   const who = userLink(r.actor), tg = userLink(r.target), d = r.details || {};
   switch (r.action) {
@@ -3659,6 +3676,7 @@ function logText(r) {
     case "post_delete": return d.by_admin ? `${who} (Verwaltung) hat einen Beitrag von ${tg} gelöscht` : `${who} hat einen eigenen Beitrag gelöscht`;
     case "vote": return d.option ? `${who} hat abgestimmt: <b>${esc(d.option)}</b>` : `${who} hat abgestimmt`;
     case "admin_reset": return `${who} hat die Plattform <b>zurückgesetzt</b> (${d.scope === "alles" ? "alles, " + (d.users_deleted ?? 0) + " Konten gelöscht" : "nur Inhalte"})`;
+    case "admin_user_delete": return `${who} hat das Konto <b>${esc(r.content || "")}</b> gelöscht`;
     case "account_deleted": return `Das Konto <b>${esc(r.content || "")}</b> wurde von der Person selbst gelöscht`;
     case "message_delete": return d.by_admin ? `${who} (Verwaltung) hat eine Chat-Nachricht gelöscht` : `${who} hat eine eigene Chat-Nachricht gelöscht`;
     case "report_create": return `${who} hat ${r.subject_type === "message" ? "eine Chat-Nachricht" : r.subject_type === "user" ? "die Person" : "einen Beitrag"} ${r.subject_type === "user" ? tg : "von " + tg} gemeldet`;
@@ -3809,7 +3827,7 @@ async function adminUsers(ab, good) {
     const list = $("#ul");
     list.innerHTML = rows.slice(0, 80).map((u, i) => `<div class="card" style="--i:${Math.min(i, 10)}" data-uid="${esc(u.id)}"><div class="u-row">${avatarHTML(u)}<div class="info"><b>${esc(u.display_name)}</b> ${roleBadge(u.role, true)}${u.is_admin ? '<span class="badge admin">Admin</span>' : ""}${officeChip(u.office)}${tagChip(u.tag)}${(u.perms || []).length ? `<span class="badge perm" title="${esc(u.perms.map(k => (PERMS[k] || [k])[0]).join(", "))}">${ic("key")} ${u.perms.length}</span>` : ""}${u.banned ? '<span class="badge gesperrt">gesperrt</span>' : ""}${u.timeout_until && new Date(u.timeout_until) > Date.now() ? `<span class="timeout-tag">${ic("clock")} Timeout bis ${timeHM(u.timeout_until)}</span>` : ""}<br><span class="muted" style="font-size:13.5px">@${esc(u.username)}${u.klasse ? " · " + esc(u.klasse) : ""}</span></div>
       ${u.is_admin ? "" : `<select data-role aria-label="Rolle">${Object.entries(ROLES).map(([k, l]) => `<option value="${k}"${u.role === k ? " selected" : ""}>${l}</option>`).join("")}</select>`}
-      <div class="btns" style="margin:0"><button class="btn small" data-uk="file">${ic("history")} Akte</button>${u.is_admin ? "" : `${extOn() ? `<button class="btn small" data-uk="rights">${ic("key")} Rechte & Amt</button>` : ""}<button class="btn small" data-uk="pw">${ic("lock")} Passwort</button>`}${u.is_admin ? "" : `<button class="btn small" data-uk="timeout" data-to="${u.timeout_until && new Date(u.timeout_until) > Date.now() ? 1 : 0}">${ic("clock")} ${u.timeout_until && new Date(u.timeout_until) > Date.now() ? "Timeout aufheben" : "Timeout"}</button>`}${u.avatar_url ? '<button class="btn small" data-uk="av">Bild entfernen</button>' : ""}${u.is_admin ? "" : `<button class="btn small ${u.banned ? "" : "danger"}" data-uk="ban" data-b="${u.banned ? 1 : 0}">${u.banned ? "Entsperren" : "Sperren"}</button>`}</div></div></div>`).join("") || emptyBox("users", "Niemand gefunden", "");
+      <div class="btns" style="margin:0"><button class="btn small" data-uk="file">${ic("history")} Akte</button>${u.is_admin ? "" : `${extOn() ? `<button class="btn small" data-uk="rights">${ic("key")} Rechte & Amt</button>` : ""}<button class="btn small" data-uk="pw">${ic("lock")} Passwort</button>`}${u.is_admin ? "" : `<button class="btn small" data-uk="timeout" data-to="${u.timeout_until && new Date(u.timeout_until) > Date.now() ? 1 : 0}">${ic("clock")} ${u.timeout_until && new Date(u.timeout_until) > Date.now() ? "Timeout aufheben" : "Timeout"}</button>`}${u.avatar_url ? '<button class="btn small" data-uk="av">Bild entfernen</button>' : ""}${u.is_admin ? "" : `<button class="btn small ${u.banned ? "" : "danger"}" data-uk="ban" data-b="${u.banned ? 1 : 0}">${u.banned ? "Entsperren" : "Sperren"}</button><button class="btn small danger" data-uk="del">${ic("trash")} Konto löschen</button>`}</div></div></div>`).join("") || emptyBox("users", "Niemand gefunden", "");
   }
   $("#uq").addEventListener("input", debounce(e => load(e.target.value), 220));
   ab.onchange = async e => { const s = e.target.closest("[data-role]"); if (!s) return; try { await api.setRole(s.closest("[data-uid]").dataset.uid, s.value); toast("Rolle geändert"); } catch (err) { toast(friendly(err.message), "error"); } };
@@ -3821,6 +3839,7 @@ async function adminUsers(ab, good) {
       else if (b.dataset.uk === "file") navigate("/admin/log/" + uid);
       else if (b.dataset.uk === "timeout") { if (b.dataset.to === "1") { await api.setTimeoutFor(uid, 0); toast("Timeout aufgehoben"); load($("#uq").value); } else if (await timeoutDialog(uid)) load($("#uq").value); }
       else if (b.dataset.uk === "av") { await api.adminClearAvatar(uid); toast("Profilbild entfernt"); load($("#uq").value); }
+      else if (b.dataset.uk === "del") { const card = b.closest(".card"); if (await adminDeleteUserFlow(adminUserCache.get(uid))) removeCard(card); }
       else if (b.dataset.uk === "ban") {
         const ban = b.dataset.b !== "1";
         if (ban && !(await confirmBox("Nutzer sperren?", "Der Nutzer kann dann nichts mehr schreiben, liken oder abstimmen.", "Sperren"))) return;
@@ -3837,10 +3856,11 @@ async function adminLog(ab, good, uid) {
   let sig = null; if (dos && api.adminUserSignals && blocksOn()) { try { sig = await api.adminUserSignals(uid); } catch (e) { } }
   let strikes = null; if (dos && api.adminStrikes && extOn()) { try { strikes = await api.adminStrikes(uid); } catch (e) { } }
   const types = [["all", "Alles"], ["posts", "Beiträge"], ["votes", "Abstimmungen"], ["reports", "Meldungen"], ["deleted", "Gelöscht"], ["admin", "Verwaltung"]];
-  ab.innerHTML = (dos ? `<div class="card dossier">${avatarHTML(dos.user, "lg")}<div><b style="font-size:18px">${esc(dos.user.display_name)}</b> ${roleBadge(dos.user.role, true)}<br><span class="muted">@${esc(dos.user.username)}${dos.user.klasse ? " · " + esc(dos.user.klasse) : ""}</span><div class="btns"><button class="btn small" data-nav="/admin/log">Alle Nutzer</button></div></div>
+  ab.innerHTML = (dos ? `<div class="card dossier">${avatarHTML(dos.user, "lg")}<div><b style="font-size:18px">${esc(dos.user.display_name)}</b> ${roleBadge(dos.user.role, true)}<br><span class="muted">@${esc(dos.user.username)}${dos.user.klasse ? " · " + esc(dos.user.klasse) : ""}</span><div class="btns"><button class="btn small" data-nav="/admin/log">Alle Nutzer</button>${dos.user.is_admin || dos.user.id === me.id ? "" : `<button class="btn small danger" data-dossier-del>${ic("trash")} Konto löschen</button>`}</div></div>
     <div class="nums"><div><b>${dos.posts}</b><span>Beiträge</span></div><div><b>${dos.votes}</b><span>Stimmen</span></div><div><b>${dos.deleted}</b><span>Gelöscht</span></div><div><b>${dos.flags}</b><span>Auffällig</span></div><div><b>${dos.reported}</b><span>Gemeldet</span></div>${sig ? `<div><b>${sig.blocked_by}</b><span>Blockiert von</span></div><div><b>${sig.reports_open}</b><span>Offene Meldungen</span></div>` : ""}${strikes != null ? `<div><b>${strikes}</b><span>Automatische Verstöße</span></div>` : ""}</div>${strikes ? `<div class="btns" style="margin-top:8px"><button class="btn small" data-strikes0>Verstöße zurücksetzen</button></div>` : ""}</div>` : `<div class="card"><div class="form-row"><div class="muted" style="font-size:14px;flex:2">Das Protokoll enthält Beiträge, Antworten, Abstimmungen und Meldungen, auch wenn sie später gelöscht wurden. Private Chats werden nicht protokolliert. Wähle einen Nutzer für seine Akte.</div><button class="btn primary" data-pick>${ic("users")} Nutzer wählen</button></div></div>`) +
     `<div class="chips">${types.map(([k, l]) => `<button class="chip${k === type ? " on" : ""}" data-t="${k}">${l}</button>`).join("")}<button class="chip exp" data-export>${ic("download")} Exportieren</button></div><div class="search-box">${ic("search")}<input id="lq" type="search" placeholder="Im Inhalt suchen" aria-label="Im Protokoll suchen"></div><div class="card" id="lg" style="padding:6px 16px"></div>`;
   const lg = $("#lg", ab);
+  $("[data-dossier-del]", ab)?.addEventListener("click", async () => { try { if (await adminDeleteUserFlow(dos.user)) navigate("/admin/users"); } catch (e) { toast(friendly(e.message), "error"); } });
   $("[data-strikes0]", ab)?.addEventListener("click", async () => {
     if (!(await bigConfirm({ icon: "shield", tone: "warn", title: "Verstöße zurücksetzen?", text: "Die automatischen Stufen fangen für diese Person wieder bei Stufe 1 an. Das steht im Protokoll.", ok: "Zurücksetzen" }))) return;
     try { await api.adminSetStrikes(uid, 0); toast("Verstöße zurückgesetzt"); adminTab("log", [uid], good); } catch (e) { toast(friendly(e.message), "error"); }
@@ -4983,6 +5003,20 @@ async function deleteAccountFlow() {
   if (!ok) return;
   me = null; stopLive(); histStack = []; current = "/"; try { history.replaceState(null, "", location.pathname); } catch (e) { }
   showAuth(); toast("Dein Konto wurde gelöscht.");
+}
+
+/* ---- Verwaltung: einzelnes Konto löschen ---- */
+async function adminDeleteUserFlow(u) {
+  if (!u) return false;
+  if (u.is_admin) { toast("Admin-Konten werden direkt in Supabase gelöscht.", "error"); return false; }
+  const ok = await modal({
+    title: "", body: `<div class="big-confirm danger"><div class="bc-ic">${ic("trash")}</div><h3>Konto von @${esc(u.username)} löschen?</h3><p>Gelöscht werden das Konto von <b>${esc(u.display_name)}</b> und alle Beiträge, Antworten, Bilder, Likes, Abstimmungen, Chats, Mitteilungen und ${esc(CURR())} dieser Person. Das lässt sich nicht rückgängig machen.</p></div>
+      <p class="muted" style="font-size:13.5px;margin:0 0 12px">Meldungen über die Person und Einträge in der Prüfung bleiben bis zum Projektende. Im Protokoll steht, dass du das Konto gelöscht hast. Die Person kann sich danach mit einem freien Einladungscode neu registrieren; wer gar nicht mehr schreiben soll, wird besser gesperrt.</p>
+      <label class="field">Zur Bestätigung den Benutzernamen eintippen: <b>${esc(u.username)}</b><input id="adl-u" autocapitalize="none" autocomplete="off" spellcheck="false"></label><div class="err"></div>`,
+    actions: [{ label: "Abbrechen", value: null }, { label: "Konto löschen", cls: "danger solid", value: true, run: async w => { const v = $("#adl-u", w).value.trim().toLowerCase(); if (v !== u.username) throw new Error("Der Benutzername stimmt nicht."); await api.adminDeleteUser(u.id, v); } }]
+  });
+  if (ok) { adminUserCache.delete(u.id); listCache = {}; toast(`Konto @${u.username} gelöscht`); }
+  return !!ok;
 }
 
 /* ---- Verwaltung: Plattform zurücksetzen ---- */
