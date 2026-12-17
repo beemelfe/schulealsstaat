@@ -1,6 +1,13 @@
-# Schulstaat
+# Roth Vegas
 
 Soziale Plattform für das Schulprojekt „Schule als Staat“: Beiträge, Abstimmungen und Wahlen, Chats, Gruppen und Parteien, Ämter, eine eigene Währung (RNG-Taler), Anzeigen und eine Verwaltung mit Moderation.
+
+## Name, Logo und Farben
+
+- Name: `STAATSNAME` in `CONFIG` (aktuell „Roth Vegas“).
+- Logo: die Flagge von Roth Vegas ist eingebettet (`FLAG_IMG`, über `LOGO_IMG` in `CONFIG`). Sie erscheint in der Seitenleiste, auf der Anmeldeseite, oben in der Handy-Ansicht und das Wappen als Symbol im Browser-Tab. `LOGO_IMG: ""` zeigt stattdessen das schlichte Symbol.
+- Farben: Grün und Weiß aus der Flagge, im hellen und im dunklen Design. Die Werte stehen ganz oben im `<style>`-Block (`--accent`, `--fill`, `--flag`).
+- Die internen Speicher-Schlüssel (`schulstaat_…`) und die Konto-Domain `schulstaat.app` bleiben absichtlich gleich, damit bestehende Konten und Einstellungen weiter funktionieren.
 
 ## Dateien
 
